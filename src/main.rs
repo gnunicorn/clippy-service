@@ -32,12 +32,12 @@ extern crate time;
 extern crate zip;
 
 // Next, we need to _register_ the other modules of this crate here, using the `mod` keyword:
-// We want it to use the handlers, helpers, github and clippy modules (all in their
+// We want it to use the handlers, helpers, hosting and clippy modules (all in their
 // respective files)
 
 mod handlers;
 mod helpers;
-mod github;
+mod hosting;
 mod clippy;
 
 // Then we  _import_ the things specifically needed for this particular module
@@ -73,6 +73,14 @@ fn main() {
         get "/sha/:user/:repo/:sha/:method" => handlers::github_handler,
         get "/:user/:repo/:branch/:method" => handlers::github_finder,
         get "/:user/:repo/:method" => handlers::github_finder
+    ));
+
+    // Projects hosted on Gitlab are available under `/gitlab/` with the same
+    // structure as the Github routes above.
+    mount.mount("/gitlab/", router!(
+        get "/sha/:user/:repo/:sha/:method" => handlers::gitlab_handler,
+        get "/:user/:repo/:branch/:method" => handlers::gitlab_finder,
+        get "/:user/:repo/:method" => handlers::gitlab_finder
     ));
 
     // Secondly we have some static files in the static/ folder we'd like to have served.
