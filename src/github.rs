@@ -10,7 +10,7 @@ use tempdir::TempDir;
 
 use redis::{Commands, PipelineCommands};
 
-use helpers::{setup_redis, log_redis, download_and_unzip};
+use helpers::{setup_redis, log_redis, clone_repo_recursive};
 use clippy::{ClippyResult, run as run_clippy};
 
 // ## Update For Github
@@ -33,17 +33,17 @@ fn update_for_github<F>(user: &str,
 
     if let Ok(temp_dir) = TempDir::new(&format!("github_{0}_{1}_{2}", user, repo, sha)) {
 
-        // Then we need to download the ZIP-Archive for the given user-repo-sha.
-        // Github has a handy URL to do that directly, which we just pass to the
-        // `download_and_unzip` function.
-        let github_url = format!("https://codeload.github.com/{0}/{1}/zip/{2}",
+        // Then we need to fetch the repository contents for the given
+        // user-repo-sha. Instead of downloading the ZIP-Archive, we clone
+        // the repository via git (including all of its submodules), so that
+        // projects relying on submodules can be linted properly, too.
+        let github_url = format!("https://github.com/{0}/{1}.git",
                                  user,
-                                 repo,
-                                 sha);
+                                 repo);
 
 
-        logger(&format!("Fetching {}", &github_url));
-        match download_and_unzip(&github_url, &temp_dir) {
+        logger(&format!("Cloning {} recursively", &github_url));
+        match clone_repo_recursive(&github_url, &sha, &temp_dir) {
             Ok(files) => {
                 // Once unzipped, we report back the files found and try to find the
                 // patch containing the 'cargo.toml' file – this iter stops at the first
