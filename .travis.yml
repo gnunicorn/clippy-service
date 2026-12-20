@@ -29,6 +29,14 @@ after_success:
       docker save dokku/clippy:latest | bzip2 | ssh root@37.139.22.109 "bunzip2 | docker load"
       ssh root@37.139.22.109 "dokku tags:deploy clippy"
 
+      if [ -n "$DOCKER_USERNAME" ] && [ -n "$DOCKER_PASSWORD" ]; then
+        docker login -u "$DOCKER_USERNAME" -p "$DOCKER_PASSWORD"
+        docker tag dokku/clippy:latest lightyear/clippy-service:latest
+        docker push lightyear/clippy-service:latest
+      else
+        echo "Docker Hub credentials not set; skipping image push"
+      fi
+
     else
       echo "Not deploying"
     fi
