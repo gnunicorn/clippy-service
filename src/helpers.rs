@@ -136,6 +136,109 @@ pub fn download_and_unzip(source_url: &str, tmp_dir: &TempDir) -> Result<Vec<Str
 }
 
 
+// ## Recursively Clone Repo
+// Given a `repo_url` to a git repository, the `git_ref` to check out and
+// a target directory `tmp_dir`, this helper clones the repository including
+// all of its submodules (`git clone --recursive`-style) and checks out the
+// requested reference. In contrast to downloading the zip archive, this makes
+// sure submodules are properly initialized and updated as well. Returns a
+// list of all files found in the checkout or a String describing the error.
+pub fn clone_repo_recursive(repo_url: &str,
+                            git_ref: &str,
+                            tmp_dir: &TempDir)
+                            -> Result<Vec<String>, String> {
+
+    use std::process::Command;
+    use std::path::Path;
+
+    // Little recursive helper to collect all files found within
+    // a directory, so we don't need any external dependencies.
+    fn collect_files(dir: &Path, paths: &mut Vec<String>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    // skip git internal data
+                    if entry.file_name().to_string_lossy() == ".git" {
+                        continue;
+                    }
+                    collect_files(&path, paths);
+                } else {
+                    paths.push(String::from(path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+
+    let checkout_path = tmp_dir.path().join("checkout");
+    let checkout_str = checkout_path.to_string_lossy().into_owned();
+
+    // Clone the repository. We can't use `--branch` as the given sha
+    // doesn't have to refer to a branch or tag, so we do a full clone
+    // and check the reference out manually afterwards.
+    let clone = Command::new("git")
+        .arg("clone")
+        .arg("--quiet")
+        .arg(repo_url)
+        .arg(&checkout_str)
+        .output();
+    match clone {
+        Ok(output) => {
+            if !output.status.success() {
+                return Err(format!("Cloning repository failed: {}",
+                                   String::from_utf8_lossy(&output.stderr)));
+            }
+        }
+        Err(error) => return Err(format!("Couldn't execute `git clone`: {}", error)),
+    }
+
+    // Check out the exact reference (sha) we were asked to lint.
+    let checkout = Command::new("git")
+        .arg("-C")
+        .arg(&checkout_str)
+        .arg("checkout")
+        .arg("--quiet")
+        .arg(git_ref)
+        .output();
+    match checkout {
+        Ok(output) => {
+            if !output.status.success() {
+                return Err(format!("Checking out {} failed: {}",
+                                   git_ref,
+                                   String::from_utf8_lossy(&output.stderr)));
+            }
+        }
+        Err(error) => return Err(format!("Couldn't execute `git checkout`: {}", error)),
+    }
+
+    // Finally fetch and check out all submodules recursively, so that
+    // projects relying on them (like rusoto) can be linted properly.
+    let submodules = Command::new("git")
+        .arg("-C")
+        .arg(&checkout_str)
+        .arg("submodule")
+        .arg("update")
+        .arg("--init")
+        .arg("--recursive")
+        .output();
+    match submodules {
+        Ok(output) => {
+            if !output.status.success() {
+                return Err(format!("Updating submodules failed: {}",
+                                   String::from_utf8_lossy(&output.stderr)));
+            }
+        }
+        Err(error) => return Err(format!("Couldn't execute `git submodule`: {}", error)),
+    }
+
+    // Collect all files found in the checkout, mirroring the behaviour
+    // of `download_and_unzip` for the consumers of this function.
+    let mut paths: Vec<String> = Vec::new();
+    collect_files(&checkout_path, &mut paths);
+    Ok(paths)
+}
+
+
 // ## Setup Redis
 // Redis is the database backend we use for almost everything. This function
 // looks up the configured REDIS_URL (from the environment) and returns a
