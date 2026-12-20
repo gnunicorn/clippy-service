@@ -23,17 +23,18 @@ use router::Router;
 use redis::{Commands, Value};
 
 use helpers::{setup_redis, fetch, get_status_or,  local_redir, set_redis_cache};
-use github::schedule_update as schedule_github_update;
+use hosting::{Hosting, schedule_update};
 
 // The base URL for our badges. We aren't actually compiling them ourselves,
 // but are reusing the great shields.io service.
 static BADGE_URL_BASE: &'static str = "https://img.shields.io/badge/";
 
 
-// Github Finder
+// ## Finder
 // Expand a branch name into the hash, cache the redirect for 5min
-// `/github/:user/:repo/badge.svg => /github/:user/:repo/:sha/badge.svg`
-pub fn github_finder(req: &mut Request) -> IronResult<Response> {
+// `/:hosting/:user/:repo/badge.svg => /:hosting/sha/:user/:repo/:sha/badge.svg`
+// `hosting` is either `github` or `gitlab`.
+fn finder(req: &mut Request, hosting: Hosting) -> IronResult<Response> {
 
     // Learn the parameters given to the request
     let router = req.extensions.get::<Router>().unwrap();
@@ -46,13 +47,18 @@ pub fn github_finder(req: &mut Request) -> IronResult<Response> {
     let method = router.find("method").unwrap_or("badge.svg");
 
     // And the cache key we use to keep the map from branch->SHA
-    let redis_key = format!("cached-sha/github/{0}/{1}:{2}", user, repo, branch);
+    let redis_key = format!("cached-sha/{0}/{1}/{2}:{3}",
+                            hosting.name(),
+                            user,
+                            repo,
+                            branch);
 
     // Let's see if redis has this key. If it does, redirect the request
     // directly
     match redis.get(redis_key.to_owned()) {
         Ok(Value::Data(sha)) => {
-            local_redir(&format!("/github/sha/{0}/{1}/{2}/{3}",
+            local_redir(&format!("/{0}/sha/{1}/{2}/{3}/{4}",
+                                 hosting.name(),
                                  user,
                                  repo,
                                  String::from_utf8(sha).unwrap(),
@@ -61,19 +67,17 @@ pub fn github_finder(req: &mut Request) -> IronResult<Response> {
         }
         // otherwise, we need to look up the current SHA for the branch
         _ => {
-            let github_url = format!("https://api.github.com/repos/{0}/{1}/git/refs/heads/{2}",
-                                     user,
-                                     repo,
-                                     branch);
-            // Fetch the content API request for the Github URL,
+            let hosting_url = hosting.branch_sha_url(user, repo, branch);
+            // Fetch the content API request for the hosting service's URL,
             // Parse its JSON and try to find the `SHA`-key.
-            if let Some(body) = fetch(&hyper_client, &github_url) {
+            if let Some(body) = fetch(&hyper_client, &hosting_url) {
                 if let Ok(json) = Json::from_str(&body) {
-                    if let Some(&Json::String(ref sha)) = json.find_path(&["object", "sha"]) {
+                    if let Some(sha) = hosting.sha_from_json(&json) {
                         // Once found, store the SHA in the cache and redirect
                         // the request to
                         set_redis_cache(&redis, &redis_key, &sha);
-                        local_redir(&format!("/github/sha/{0}/{1}/{2}/{3}",
+                        local_redir(&format!("/{0}/sha/{1}/{2}/{3}/{4}",
+                                             hosting.name(),
                                              user,
                                              repo,
                                              sha,
@@ -82,33 +86,49 @@ pub fn github_finder(req: &mut Request) -> IronResult<Response> {
                     } else {
                         // If we couldn't find the SHA, then there is a problem
                         // we need to inform the user about. Usually this means
-                        // they did a typo or the content moved – either way, we
-                        // fire a 404 – Not Found.
-                        warn!("{}: SHA not found in JSON: {}", &github_url, &json);
+                        // they did a typo or the content moved – either way, we
+                        // fire a 404 – Not Found.
+                        warn!("{}: SHA not found in JSON: {}", &hosting_url, &json);
                         Ok(Response::with((status::NotFound,
-                                           format!("Couldn't find on Github {}", &github_url))))
+                                           format!("Couldn't find on {} {}",
+                                                   hosting.display_name(),
+                                                   &hosting_url))))
                     }
                 } else {
-                    warn!("{}: Couldn't parse Githubs JSON response: {}",
-                          &github_url,
+                    warn!("{}: Couldn't parse JSON response: {}",
+                          &hosting_url,
                           &body);
                     Ok(Response::with((status::InternalServerError,
-                                       "Couldn't parse Githubs JSON response")))
+                                       "Couldn't parse JSON response")))
                 }
             } else {
                 Ok(Response::with((status::NotFound,
-                                   format!("Couldn't find on Github {}", &github_url))))
+                                   format!("Couldn't find on {} {}",
+                                           hosting.display_name(),
+                                           &hosting_url))))
             }
         }
     }
 }
 
-// ## Github Handler
+// ## Github Finder
+// Look up the SHA for a branch on Github.
+pub fn github_finder(req: &mut Request) -> IronResult<Response> {
+    finder(req, Hosting::Github)
+}
+
+// ## Gitlab Finder
+// Look up the SHA for a branch on Gitlab.
+pub fn gitlab_finder(req: &mut Request) -> IronResult<Response> {
+    finder(req, Hosting::Gitlab)
+}
+
+// ## Handler
 // Handle the request for a status report of a user-repo-sha combination.
 // Usually the request ends up here after having been redirected via the
-// `github_finder`-handler.
+// finder-handler.
 // In this request is where the actual sausage is done.
-pub fn github_handler(req: &mut Request) -> IronResult<Response> {
+fn handler(req: &mut Request, hosting: Hosting) -> IronResult<Response> {
 
     // First extract all the request information
     let router = req.extensions.get::<Router>().unwrap();
@@ -127,11 +147,15 @@ pub fn github_handler(req: &mut Request) -> IronResult<Response> {
     };
 
     // Use `get_status_or` to look up and map the cached result
-    // or trigger a `schedule_github_update` if that isn't found yet
-    let result_key = format!("result/github/{0}/{1}:{2}", user, repo, sha);
+    // or trigger a `schedule_update` if that isn't found yet
+    let result_key = format!("result/{0}/{1}/{2}:{3}",
+                             hosting.name(),
+                             user,
+                             repo,
+                             sha);
     let (text, color): (String, String) = get_status_or(
         redis.get(result_key.to_owned()),
-        || schedule_github_update(&user, &repo, &sha));
+        || schedule_update(hosting, &user, &repo, &sha));
 
     // Then render the response
     let mut response = match method {
@@ -192,7 +216,11 @@ pub fn github_handler(req: &mut Request) -> IronResult<Response> {
         // for rust to guess the proper types. So we have to specify the types and iterator
         // rather explictly at times.
         "log" => {
-            let log_key = format!("log/github/{0}/{1}:{2}", user, repo, sha);
+            let log_key = format!("log/{0}/{1}/{2}:{3}",
+                                  hosting.name(),
+                                  user,
+                                  repo,
+                                  sha);
             match redis.lrange(log_key.to_owned(), 0, -1) {
                 Ok(Some(Value::Bulk(logs))) => {
                     let logs: Vec<String> = logs.iter()
@@ -223,4 +251,16 @@ pub fn github_handler(req: &mut Request) -> IronResult<Response> {
 
     response.headers.set(CacheControl(vec![CacheDirective::NoCache]));
     Ok(response)
+}
+
+// ## Github Handler
+// Handle requests for Github-hosted projects.
+pub fn github_handler(req: &mut Request) -> IronResult<Response> {
+    handler(req, Hosting::Github)
+}
+
+// ## Gitlab Handler
+// Handle requests for Gitlab-hosted projects.
+pub fn gitlab_handler(req: &mut Request) -> IronResult<Response> {
+    handler(req, Hosting::Gitlab)
 }
