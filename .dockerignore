@@ -1,0 +1,6 @@
+.git
+.vagrant
+target
+dump.rdb
+etc/deploy_key
+*.swp
